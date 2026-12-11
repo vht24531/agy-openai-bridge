@@ -13,7 +13,7 @@ from aiohttp import web
 from . import __version__
 from .acp import AcpError
 from .convo import RequestError
-from .engine import Engine
+from .engine import AgyNotice, Engine
 
 log = logging.getLogger(__name__)
 
@@ -95,6 +95,9 @@ async def chat_completions(request: web.Request) -> web.StreamResponse:
                     usage, finish = ev.usage, ev.finish_reason
         except RequestError as e:
             return _err(400, str(e))
+        except AgyNotice as e:
+            log.warning("agy notice: %s", e)
+            return _err(429, str(e), "rate_limit_error")
         except AcpError as e:
             log.error("agy error: %s", e)
             return _err(502, f"agy error: {e}", "upstream_error")
@@ -107,19 +110,55 @@ async def chat_completions(request: web.Request) -> web.StreamResponse:
             "usage": usage or {},
         })  # fmt: skip
 
-    # streaming: validate before committing to a 200 response
+    # streaming: wait briefly for the first event so request errors still get a proper
+    # 4xx/5xx; if it takes longer (history import), open the stream and send SSE comments
+    # as keep-alives so the client does not time out.
+    import asyncio
+
+    headers = {"Content-Type": "text/event-stream", "Cache-Control": "no-cache", **_cors()}
+    resp = web.StreamResponse(headers=headers)
+    first_task = asyncio.ensure_future(gen.__anext__())
+    first = None
     try:
-        first = await gen.__anext__()
+        done, _ = await asyncio.wait({first_task}, timeout=3)
+        if not done:
+            await resp.prepare(request)
+            while not first_task.done():
+                await resp.write(b": waiting for agy\n\n")
+                await asyncio.wait({first_task}, timeout=10)
+        first = first_task.result()
     except StopAsyncIteration:
         first = None
     except RequestError as e:
-        return _err(400, str(e))
+        if not resp.prepared:
+            return _err(400, str(e))
+        await resp.write(f"data: {json.dumps({'error': {'message': str(e)}})}\n\n".encode())
+        return resp
+    except AgyNotice as e:
+        log.warning("agy notice: %s", e)
+        if not resp.prepared:
+            return _err(429, str(e), "rate_limit_error")
+        await resp.write(f"data: {json.dumps({'error': {'message': str(e)}})}\n\n".encode())
+        return resp
     except AcpError as e:
         log.error("agy error: %s", e)
-        return _err(502, f"agy error: {e}", "upstream_error")
-    headers = {"Content-Type": "text/event-stream", "Cache-Control": "no-cache", **_cors()}
-    resp = web.StreamResponse(headers=headers)
-    await resp.prepare(request)
+        if not resp.prepared:
+            return _err(502, f"agy error: {e}", "upstream_error")
+        await resp.write(f"data: {json.dumps({'error': {'message': str(e)}})}\n\n".encode())
+        return resp
+    except ConnectionResetError:
+        # Keep the agy work going in the background: the history import (and the turn)
+        # gets recorded, so the client's retry reuses it instead of starting over.
+        log.warning("client disconnected while waiting; finishing the turn in the background")
+        asyncio.ensure_future(_drain(first_task, gen))
+        return resp
+    if not resp.prepared:
+        try:
+            await resp.prepare(request)
+        except ConnectionResetError:
+            log.warning("client disconnected before the reply started (the turn itself completed)")
+            await gen.aclose()
+            return resp
 
     async def send(delta: dict, finish=None, usage=None):
         chunk = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
@@ -146,11 +185,21 @@ async def chat_completions(request: web.Request) -> web.StreamResponse:
         log.info("client disconnected; cancelling turn")
         await gen.aclose()
         return resp
-    except AcpError as e:
+    except AcpError as e:  # includes AgyNotice
         log.error("agy error mid-stream: %s", e)
         await resp.write(f"data: {json.dumps({'error': {'message': str(e)}})}\n\n".encode())
     await resp.write(b"data: [DONE]\n\n")
     return resp
+
+
+async def _drain(first_task, gen) -> None:
+    """Run an abandoned turn to completion so its result is recorded as a checkpoint."""
+    try:
+        await first_task
+        async for _ in gen:
+            pass
+    except Exception as e:  # noqa: BLE001 - background, just log
+        log.info("background turn ended: %s", e)
 
 
 def make_app(engine: Engine) -> web.Application:

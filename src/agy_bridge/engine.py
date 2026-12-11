@@ -7,6 +7,7 @@ import contextlib
 import difflib
 import logging
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -53,6 +54,7 @@ class Plan:
     continue_prefix: str = ""  # partial assistant text being continued
     notes: list[str] = field(default_factory=list)
     seen_ctx: list[str] = field(default_factory=list)  # every context paragraph the session knows
+    dialogue: list[Msg] = field(default_factory=list)  # full visible dialogue of the request
 
 
 class Engine:
@@ -77,6 +79,7 @@ class Engine:
         self._models: list[dict] = []
         self._models_at = 0.0
         self._janitor: asyncio.Task | None = None
+        self._chat_locks: dict[str, asyncio.Lock] = {}
 
     # ------------------------------------------------------------------ setup
     def _write_agent_file(self) -> None:
@@ -259,6 +262,7 @@ class Engine:
             base=cp, depth=depth, missed=missed, current=current, continue_last=continue_last,
             ctx=ctx, ctx_update=ctx_update, new_session=cp is None,
             reply_parent_key=parent_key, continue_prefix=prefix, notes=parsed.notes, seen_ctx=seen,
+            dialogue=dlg,
         )  # fmt: skip
 
     # ------------------------------------------------------------------ sessions
@@ -348,7 +352,10 @@ class Engine:
         model = self.resolve_model(body.get("model"), body.get("reasoning_effort"))
         stops = body.get("stop")
         stops = [stops] if isinstance(stops, str) else (stops or [])
-        async with self._sem:
+        # Requests for the same chat are serialized: a retry that arrives while a long
+        # history import is running must reuse it, not start a second import.
+        lock = self._chat_locks.setdefault(_chat_id(parsed), asyncio.Lock())
+        async with lock, self._sem:
             plan = self.plan(parsed)
             try:
                 sid, plan = await self._acquire_session(plan, parsed.base_system, model)
@@ -358,9 +365,15 @@ class Engine:
             async for ev in self._run_turn(sid, plan, parsed, model, stops):
                 yield ev
 
-    async def _import_history(self, sid: str, missed: list[Msg]) -> None:
-        """Send a long recap as several silent turns so agy does not truncate it."""
+    async def _import_history(self, sid: str, plan: Plan, missed: list[Msg], model: str) -> None:
+        """Send a long recap as several silent turns so agy does not truncate it.
+
+        Afterwards the imported state is recorded as a checkpoint (keyed by the visible
+        history, ending on its last assistant message), so a retry or a later request
+        reuses it instead of importing again.
+        """
         parts = convo.recap_parts(missed)
+        message_id = None
         for i, part in enumerate(parts):
             log.info(
                 "importing history part %d/%d (%d bytes) into %s",
@@ -369,18 +382,45 @@ class Engine:
                 len(part.encode()),
                 sid[:8],
             )
-            res = await self.acp.request(
-                "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": part}]}
-            )
+            q = self.acp.subscribe(sid)
+            said = []
+            try:
+                res = await self.acp.request(
+                    "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": part}]}
+                )
+                while not q.empty():
+                    ev = self._update_event(q.get_nowait() or {})
+                    if ev and ev[0] == "text":
+                        said.append(ev[1])
+                        message_id = ev[2] or message_id
+            finally:
+                self.acp.unsubscribe(sid, q)
+            if _is_notice("".join(said), (res or {}).get("usage")):
+                raise AgyNotice("".join(said).strip())
             if (res or {}).get("stopReason", "end_turn") != "end_turn":
                 raise AcpError(f"history import stopped: {res}")
+        # checkpoint = state after the last imported assistant message
+        end = plan.depth + len(missed)
+        while end > plan.depth and plan.dialogue[end - 1].role != "assistant":
+            end -= 1
+        if end > plan.depth and message_id:
+            dlg = plan.dialogue[:end]
+            keys = convo.chain_keys(dlg)
+            last = dlg[-1]
+            cp = Checkpoint(
+                keys[-1], sid, message_id, keys[-2], end, plan.seen_ctx, convo.norm(last), model,
+                convo.tail_key(dlg, end),
+            )  # fmt: skip
+            self.store.put(cp)
+            self.store.set_session(sid, cp.key, model)
+            log.info("history import of %d messages saved as checkpoint", end)
 
     async def _run_turn(self, sid, plan: Plan, parsed, model, stops) -> AsyncIterator[Event]:
         await self._set_model(sid, model)
         if plan.missed and convo.needs_split(plan.missed, plan.current, plan.notes, plan.ctx_update):
             self._busy.add(sid)
             try:
-                await self._import_history(sid, plan.missed)
+                await self._import_history(sid, plan, plan.missed, model)
             finally:
                 self._busy.discard(sid)
             plan.missed = []
@@ -403,6 +443,7 @@ class Engine:
         reply: list[str] = []
         message_id: str | None = None
         completed = False
+        held: list[str] = []
         task = asyncio.create_task(self.acp.request("session/prompt", {"sessionId": sid, "prompt": blocks}))
         try:
             while True:
@@ -418,6 +459,9 @@ class Engine:
                     kind, chunk, mid = ev
                     if kind == "text":
                         message_id = mid or message_id
+                        if held or (not reply and _NOTICE.match(chunk)):
+                            held.append(chunk)  # maybe an agy notice; decide at the end
+                            continue
                         out = stop.feed(chunk)
                         if out:
                             reply.append(out)
@@ -427,6 +471,15 @@ class Engine:
                     continue
                 getter.cancel()
                 result = task.result() or {}
+                if held:
+                    text_held = "".join(held)
+                    if _is_notice(text_held, result.get("usage")):
+                        raise AgyNotice(text_held.strip())
+                    out = stop.feed(text_held)
+                    if out:
+                        reply.append(out)
+                        yield Event("text", out)
+                    held = []
                 # drain updates that raced with the reply
                 while not q.empty():
                     msg = q.get_nowait()
@@ -515,6 +568,18 @@ class _Replan(Exception):
     pass
 
 
+class AgyNotice(AcpError):
+    """agy answered with a status notice (quota exhausted, etc.) instead of a model reply."""
+
+
+_NOTICE = re.compile(r"^\s*⚠")
+
+
+def _is_notice(text: str, usage: dict | None) -> bool:
+    # Notices are short, start with a warning sign and carry no token usage.
+    return bool(_NOTICE.match(text)) and len(text) < 600 and not (usage or {}).get("outputTokens")
+
+
 def _fresh(plan: Plan, parsed: convo.Parsed) -> Plan:
     """Fallback when a checkpoint cannot be reused: replay the visible chat once."""
     dlg = parsed.dialogue
@@ -525,8 +590,13 @@ def _fresh(plan: Plan, parsed: convo.Parsed) -> Plan:
     return Plan(
         base=None, depth=0, missed=missed, current=current, continue_last=plan.continue_last,
         ctx=plan.ctx, ctx_update="", new_session=True, reply_parent_key=plan.reply_parent_key,
-        continue_prefix=plan.continue_prefix, notes=plan.notes, seen_ctx=plan.ctx,
+        continue_prefix=plan.continue_prefix, notes=plan.notes, seen_ctx=plan.ctx, dialogue=dlg,
     )  # fmt: skip
+
+
+def _chat_id(parsed: convo.Parsed) -> str:
+    """Rough identity of a chat: the first two dialogue messages (greeting + first reply)."""
+    return "|".join(convo.norm(m)[:200] for m in parsed.dialogue[:2])
 
 
 def _dump(d: str, sid: str, parsed: convo.Parsed, text: str) -> None:

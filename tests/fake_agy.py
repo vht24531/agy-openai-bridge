@@ -72,6 +72,17 @@ def main():
             s["turns"].append(text)
             n = len(s["turns"])
             last = text.strip().splitlines()[-1] if text.strip() else ""
+            if "SLOW_TEST" in text:
+                import time
+
+                time.sleep(0.3)
+            if "QUOTA_TEST" in text or os.environ.get("FAKE_AGY_QUOTA"):
+                notice = "\n⚠ Individual quota reached. Resets in 2h.\n"
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "agent_message_chunk", "messageId": f"step-{n}",
+                    "content": {"type": "text", "text": notice}}}})  # fmt: skip
+                send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+                continue
             COUNTER[0] += 1
             reply = f"echo({n}): {last}" + (
                 f" variant {COUNTER[0]} " + str(uuid.uuid4()) * 2 if os.environ.get("FAKE_AGY_UNIQUE") else ""

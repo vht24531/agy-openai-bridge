@@ -358,3 +358,77 @@ def test_recap_parts_splits_huge_single_message():
     parts = recap_parts([Msg("user", ("word " * 20 + "\n") * 5000)], limit=50_000)
     assert len(parts) > 1 and all(len(p.encode()) <= 50_000 for p in parts)
     assert "[user, continued]:" in parts[1]
+
+
+def _big_chat(n=60):
+    filler = "lorem ipsum dolor sit amet " * 200
+    hist = SYS + [GREET]
+    for i in range(n):
+        hist += [
+            {"role": "user", "content": f"q{i} {filler}"},
+            {"role": "assistant", "content": f"a{i} {filler}"},
+        ]
+    return hist
+
+
+def _imports(agy_log):
+    return [m for m in prompts(agy_log) if 'part="' in m["params"]["prompt"][0]["text"]]
+
+
+async def test_concurrent_retry_does_not_import_twice(client, agy_log):
+    import asyncio
+
+    hist = _big_chat() + [{"role": "user", "content": "new question"}]
+    r1, r2 = await asyncio.gather(chat(client, hist), chat(client, hist))
+    n_parts = len(convo_parts(hist))
+    assert len(_imports(agy_log)) == n_parts  # imported once, not twice
+    assert len(calls(agy_log, "session/new")) == 1
+    # the second request was served as a swipe: fork after the imported history
+    assert len(calls(agy_log, "session/fork")) == 1
+
+
+async def test_regenerate_after_import_reuses_it(client, agy_log):
+    hist = _big_chat() + [{"role": "user", "content": "new question"}]
+    await chat(client, hist)
+    n = len(_imports(agy_log))
+    await chat(client, hist)  # swipe / regenerate of the first reply after import
+    assert len(_imports(agy_log)) == n
+    assert len(calls(agy_log, "session/new")) == 1
+    assert prompts(agy_log)[-1]["params"]["prompt"][0]["text"] == "new question"
+
+
+def convo_parts(hist):
+    from agy_bridge import convo
+
+    parsed = convo.parse_messages(hist)
+    return convo.recap_parts(parsed.dialogue[:-1])
+
+
+async def test_quota_notice_is_an_error_not_a_reply(client, agy_log):
+    hist = SYS + [GREET, {"role": "user", "content": "hi QUOTA_TEST"}]
+    r = await client.post("/v1/chat/completions", json={"messages": hist})
+    assert r.status == 429
+    assert "quota" in (await r.json())["error"]["message"]
+    r = await client.post("/v1/chat/completions", json={"messages": hist, "stream": True})
+    raw = (await r.read()).decode()
+    assert "quota" in raw and "echo(" not in raw
+    # nothing was recorded as a reply: the next normal message starts cleanly
+    text, _ = await chat(client, SYS + [GREET, {"role": "user", "content": "hi"}])
+    assert text.startswith("echo(")
+
+
+async def test_disconnect_during_import_then_retry(client, agy_log):
+    import asyncio
+
+    hist = _big_chat()
+    hist[2]["content"] += " SLOW_TEST"  # each import part takes 0.3 s in the fake
+    hist.append({"role": "user", "content": "new question"})
+    body = {"messages": hist, "stream": True}
+    try:
+        await asyncio.wait_for(client.post("/v1/chat/completions", json=body), timeout=0.2)
+    except asyncio.TimeoutError:
+        pass  # client gave up mid-import
+    text, _ = await asyncio.wait_for(chat(client, hist), timeout=30)  # retry must not hang
+    assert text.startswith("echo(")
+    assert len(_imports(agy_log)) == len(convo_parts(hist))  # imported once
+    assert len(calls(agy_log, "session/new")) == 1
