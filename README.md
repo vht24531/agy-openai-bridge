@@ -57,6 +57,8 @@ Options (`agy-bridge --help`):
 | `--data-dir` / `AGY_BRIDGE_DATA_DIR` | `~/.local/state/agy-openai-bridge` (`%LOCALAPPDATA%` on Windows) | checkpoints DB, agent file, logs |
 | `--show-thinking` | off | stream thoughts as `reasoning_content` |
 | `--max-concurrent` | `2` | simultaneous turns |
+| `AGY_BRIDGE_PRUNE_SWIPES_HOURS` | `6` | auto-delete swipe branches you moved away from (0 = off) |
+| `AGY_BRIDGE_PRUNE_IDLE_DAYS` | `30` | auto-delete conversations unused this long (0 = off) |
 | `--prune DAYS` | | delete bridge-created agy conversations unused for DAYS days, then exit |
 | `AGY_BRIDGE_DEBUG_DIR` | off | dump each parsed request + the exact text sent to agy |
 
@@ -67,9 +69,14 @@ Options (`agy-bridge --help`):
 3. Model: choose one from the list (e.g. `gemini-4-neon-medium`, `claude-sonnet-5-5-medium`).
 4. Connect. Chat, swipe, continue and edit work as usual.
 
+5. **Unlock Context Size and set it high** (e.g. 200k–1M). SillyTavern's default (~4k)
+   makes it drop examples, lore and old messages from every request. agy's real window is
+   1M (Gemini) / 1M (Claude), and the bridge only forwards what's new, so a large value
+   costs nothing extra.
+
 Tips:
-- Sampler settings (temperature, top-p, max tokens…) are **ignored**: agy doesn't expose
-  them. Ask for reply length in your prompt instead. Stop strings work.
+- Sampler settings (temperature, top-p…) and Max Response Length are **ignored**: agy
+  doesn't expose them. Ask for reply length in your prompt instead. Stop strings work.
 - Switching model mid-chat works (applied per agy conversation).
 - Swiping the very first reply starts a new agy conversation (there's nothing to fork from).
 - Rewriting the character's reply heavily makes the bridge resend the visible chat once as
@@ -101,14 +108,26 @@ Enforcement is automated and opaque. Using this is **at your own risk**: a viola
 suspend your Antigravity access (Google says not your broader Google account, with an
 appeal path). Not affiliated with Google.
 
-## Housekeeping
+## Conversations and cleanup
 
-Every new chat, swipe or fork creates an agy conversation (visible in `agy conversations
-list`). Clean old ones with:
+One SillyTavern chat maps to one agy conversation while you move forward. Each branch point
+(swipe, regenerate, edit) forks a new agy conversation that shares history up to that
+point. The bridge cleans these up automatically, every 10 minutes:
 
-```bash
-agy-bridge --prune 14   # delete bridge-created conversations unused for 14 days
-```
+- **Abandoned swipes**: a branch whose last reply lost to a newer swipe of the same
+  message, unused for 6h, with nothing forked from it.
+- **Idle conversations**: unused for 30 days.
+
+Deletion uses `agy conversations clean` and only touches conversations the bridge created.
+
+Coming back later is safe:
+- **Swiping back to a pruned reply.** Its history lives on in the fork, which inherits the
+  shared turns. The bridge forks from there and sends the old reply once as context.
+- **A chat the bridge has never seen** (an old chat, one from another API, or one whose
+  conversations were all pruned). The first request sends the visible history **once**
+  as context. After that it's incremental again.
+
+Manual: `agy-bridge --prune 14` deletes everything unused for 14 days.
 
 ## Development
 

@@ -239,3 +239,90 @@ def test_prune(tmp_path, agy_log):
     cmds = [json.loads(line) for line in open(agy_log, encoding="utf-8")]
     assert cmds == [{"cmd": ["conversations", "clean", "--yes", "old-1"]}]
     assert [s for s, _ in st.all_sessions()] == ["new-1"]
+
+
+def _age(engine, sid, hours):
+    old = _now() - hours * 3600
+    engine.store.db.execute("UPDATE sessions SET used=? WHERE session_id=?", (old, sid))
+    engine.store.db.execute("UPDATE checkpoints SET used=? WHERE session_id=?", (old, sid))
+
+
+def _now():
+    import time as _t
+
+    return _t.time()
+
+
+def _clean_cmds(agy_log):
+    return [m["cmd"] for m in (json.loads(line) for line in open(agy_log, encoding="utf-8")) if "cmd" in m]
+
+
+async def test_auto_prune_abandoned_swipe_and_come_back(aiohttp_client, tmp_path, agy_log, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_UNIQUE", "1")
+    engine = Engine(make_cfg(tmp_path))
+    client = await aiohttp_client(make_app(engine))
+    u1 = {"role": "user", "content": "A room please"}
+    a1, _ = await chat(client, SYS + [GREET, u1])
+    u2 = {"role": "user", "content": "And a meal"}
+    hist = SYS + [GREET, u1, {"role": "assistant", "content": a1}, u2]
+    original, _ = await chat(client, hist)
+    swipe, _ = await chat(client, hist)  # fork B
+    orig_sid = prompts(agy_log)[0]["params"]["sessionId"]
+    fork_sid = prompts(agy_log)[-1]["params"]["sessionId"]
+    assert orig_sid != fork_sid
+
+    # nothing is pruned while fresh
+    assert await engine.prune() == []
+    # original branch abandoned for > 6h -> pruned
+    _age(engine, orig_sid, 7)
+    assert await engine.prune() == [orig_sid]
+    assert _clean_cmds(agy_log) == [["conversations", "clean", "--yes", orig_sid]]
+
+    # the swiped-to branch keeps working
+    await chat(
+        client, hist + [{"role": "assistant", "content": swipe}, {"role": "user", "content": "thanks"}]
+    )
+    assert prompts(agy_log)[-1]["params"]["sessionId"] == fork_sid
+    assert prompts(agy_log)[-1]["params"]["prompt"][0]["text"] == "thanks"
+
+    # swipe back to the pruned original reply and continue: forks the shared history
+    # (inherited by the fork) and sends only the original reply once as context
+    n_new = len(calls(agy_log, "session/new"))
+    await chat(
+        client, hist + [{"role": "assistant", "content": original}, {"role": "user", "content": "back"}]
+    )
+    assert len(calls(agy_log, "session/new")) == n_new
+    last = prompts(agy_log)[-1]["params"]
+    assert last["sessionId"] not in (orig_sid, fork_sid)
+    assert original in last["prompt"][0]["text"]
+    assert last["prompt"][0]["text"].rstrip().endswith("back")
+    fork_call = calls(agy_log, "session/fork")[-1]["params"]
+    assert fork_call["sessionId"] == fork_sid
+
+
+async def test_auto_prune_keeps_live_branches(aiohttp_client, tmp_path, agy_log):
+    engine = Engine(make_cfg(tmp_path))
+    client = await aiohttp_client(make_app(engine))
+    hist = SYS + [GREET, {"role": "user", "content": "hi"}]
+    a1, _ = await chat(client, hist)
+    hist += [{"role": "assistant", "content": a1}, {"role": "user", "content": "x"}]
+    await chat(client, hist)
+    sid = prompts(agy_log)[0]["params"]["sessionId"]
+    _age(engine, sid, 24 * 10)  # old but no competing swipe -> kept (idle limit is 30 days)
+    assert await engine.prune() == []
+    _age(engine, sid, 24 * 31)
+    assert await engine.prune() == [sid]
+
+
+async def test_unknown_chat_is_replayed_once_then_incremental(client, agy_log):
+    # a chat that was never sent through the bridge (or whose conversations were pruned)
+    hist = SYS + [GREET]
+    for i in range(3):
+        hist += [{"role": "user", "content": f"old q{i}"}, {"role": "assistant", "content": f"old a{i}"}]
+    hist.append({"role": "user", "content": "new question"})
+    a, _ = await chat(client, hist)
+    first = prompts(agy_log)[0]["params"]["prompt"][0]["text"]
+    assert "<conversation_so_far>" in first and "old a2" in first and first.rstrip().endswith("new question")
+    await chat(client, hist + [{"role": "assistant", "content": a}, {"role": "user", "content": "next"}])
+    assert prompts(agy_log)[-1]["params"]["prompt"][0]["text"] == "next"
+    assert len(calls(agy_log, "session/new")) == 1

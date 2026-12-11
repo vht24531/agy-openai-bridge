@@ -110,9 +110,46 @@ class Engine:
             self._janitor.cancel()
         await self.acp.close()
 
+    async def prune(self) -> list[str]:
+        """Delete abandoned swipe branches and long-idle conversations (see Store.prune_candidates)."""
+        swipe = self.cfg.prune_swipes_hours * 3600 or None
+        idle = self.cfg.prune_idle_days * 86400 or None
+        if not swipe and not idle:
+            return []
+        ids = [s for s in self.store.prune_candidates(time.time(), swipe, idle) if s not in self._busy]
+        done: list[str] = []
+        for i in range(0, len(ids), 50):
+            batch = ids[i : i + 50]
+            for sid in batch:
+                if sid in self._loaded:
+                    with contextlib.suppress(Exception):
+                        await self.acp.request("session/close", {"sessionId": sid}, timeout=30)
+                    self._loaded.pop(sid, None)
+            proc = await asyncio.create_subprocess_exec(
+                *self.agy, "conversations", "clean", "--yes", *batch,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            )  # fmt: skip
+            out, _ = await proc.communicate()
+            if proc.returncode != 0:
+                log.warning("agy conversations clean failed: %s", out.decode(errors="replace")[-300:])
+                break
+            for sid in batch:
+                self.store.remove_session(sid)
+            done += batch
+        if done:
+            log.info("pruned %d agy conversation(s)", len(done))
+        return done
+
     async def _janitor_loop(self) -> None:
+        last_prune = 0.0
         while True:
             await asyncio.sleep(60)
+            if time.time() - last_prune > 600:
+                last_prune = time.time()
+                try:
+                    await self.prune()
+                except Exception:  # pragma: no cover - defensive
+                    log.exception("prune failed")
             cutoff = time.time() - self.cfg.idle_close_seconds
             for sid, used in list(self._loaded.items()):
                 if used < cutoff and sid not in self._busy:
@@ -271,6 +308,7 @@ class Engine:
         sid = res["sessionId"]
         self._loaded[sid] = time.time()
         self.store.set_session(sid, cp.key, self.store.session_model(cp.session_id))
+        self.store.set_fork(sid, cp.session_id, cp.depth)
         log.info("forked %s@%s -> %s", cp.session_id[:8], cp.message_id, sid[:8])
         return sid
 
@@ -285,6 +323,7 @@ class Engine:
         self._sync_generation()
         cp = plan.base
         if cp is not None:
+            self.store.touch(cp.key)
             tip_ok = self.store.session_tip(cp.session_id) == cp.key and cp.session_id not in self._busy
             try:
                 if tip_ok:

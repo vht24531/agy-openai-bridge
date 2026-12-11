@@ -55,4 +55,7 @@ class Config:
     fuzzy_ratio: float = 0.9
     ctx_similarity: float = 0.5
     allow_remote: bool = False
+    # automatic cleanup of agy conversations created by the bridge (0 disables)
+    prune_swipes_hours: float = field(default_factory=lambda: float(_env("PRUNE_SWIPES_HOURS", "6")))
+    prune_idle_days: float = field(default_factory=lambda: float(_env("PRUNE_IDLE_DAYS", "30")))
     debug_dir: str | None = field(default_factory=lambda: _env("DEBUG_DIR"))  # dumps parsed turns

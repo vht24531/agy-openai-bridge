@@ -12,6 +12,7 @@ import sys
 import uuid
 
 LOG = os.environ.get("FAKE_AGY_LOG")
+COUNTER = [0]
 sessions = {}  # sid -> {"turns": [prompt_text,...], "system": str}
 
 
@@ -71,7 +72,10 @@ def main():
             s["turns"].append(text)
             n = len(s["turns"])
             last = text.strip().splitlines()[-1] if text.strip() else ""
-            reply = f"echo({n}): {last}"
+            COUNTER[0] += 1
+            reply = f"echo({n}): {last}" + (
+                f" variant {COUNTER[0]} " + str(uuid.uuid4()) * 2 if os.environ.get("FAKE_AGY_UNIQUE") else ""
+            )
             for chunk in (reply[: len(reply) // 2], reply[len(reply) // 2 :]):
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
                     "sessionUpdate": "agent_message_chunk", "messageId": f"step-{n}",
