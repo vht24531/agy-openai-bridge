@@ -326,3 +326,35 @@ async def test_unknown_chat_is_replayed_once_then_incremental(client, agy_log):
     await chat(client, hist + [{"role": "assistant", "content": a}, {"role": "user", "content": "next"}])
     assert prompts(agy_log)[-1]["params"]["prompt"][0]["text"] == "next"
     assert len(calls(agy_log, "session/new")) == 1
+
+
+async def test_long_unknown_chat_is_imported_in_parts(client, agy_log):
+    # agy truncates single turns at ~190 KB; a big recap must be split
+    filler = "lorem ipsum dolor sit amet " * 200  # ~5.4 KB per message
+    hist = SYS + [GREET]
+    for i in range(60):
+        hist += [
+            {"role": "user", "content": f"q{i} {filler}"},
+            {"role": "assistant", "content": f"a{i} {filler}"},
+        ]
+    hist.append({"role": "user", "content": "the actual new question"})
+    a, _ = await chat(client, hist)
+    ps = [m["params"]["prompt"][0]["text"] for m in prompts(agy_log)]
+    assert len(ps) >= 4
+    assert all(len(p.encode()) <= 150_000 for p in ps)
+    assert all('part="' in p and "reply only: ok" in p for p in ps[:-1])
+    assert "q0 " in ps[0] and "a59 " in ps[-2]
+    assert ps[-1] == "the actual new question"
+    assert a.startswith(f"echo({len(ps)}):")
+    # next turn is incremental, same session
+    await chat(client, hist + [{"role": "assistant", "content": a}, {"role": "user", "content": "next"}])
+    assert prompts(agy_log)[-1]["params"]["prompt"][0]["text"] == "next"
+    assert len(calls(agy_log, "session/new")) == 1
+
+
+def test_recap_parts_splits_huge_single_message():
+    from agy_bridge.convo import Msg, recap_parts
+
+    parts = recap_parts([Msg("user", ("word " * 20 + "\n") * 5000)], limit=50_000)
+    assert len(parts) > 1 and all(len(p.encode()) <= 50_000 for p in parts)
+    assert "[user, continued]:" in parts[1]

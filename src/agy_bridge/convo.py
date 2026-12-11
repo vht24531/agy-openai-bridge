@@ -268,3 +268,71 @@ class StopFilter:
     def flush(self) -> str:
         out, self.buf = ("" if self.stopped else self.buf), ""
         return out
+
+
+# --------------------------------------------------------------------------- long recaps
+# agy truncates a single user turn at roughly 190 KB ("<truncated N bytes>"), dropping the
+# end of the message. Recaps larger than this are imported over several turns instead.
+MAX_TURN_BYTES = 150_000
+
+
+def _bytes(s: str) -> int:
+    return len(s.encode("utf-8"))
+
+
+def _split_text(text: str, limit: int) -> list[str]:
+    """Split one oversized message on line/space boundaries into <= limit-byte pieces."""
+    pieces, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        while _bytes(line) > limit:
+            cut = line[: limit // 4]
+            sp = cut.rfind(" ")
+            cut = cut[: sp + 1] if sp > 0 else cut
+            if cur:
+                pieces.append(cur)
+                cur = ""
+            pieces.append(cut)
+            line = line[len(cut) :]
+        if _bytes(cur) + _bytes(line) > limit:
+            pieces.append(cur)
+            cur = ""
+        cur += line
+    if cur:
+        pieces.append(cur)
+    return pieces
+
+
+def recap_parts(missed: list[Msg], limit: int = MAX_TURN_BYTES) -> list[str]:
+    """Group missed messages into history-import turns that each fit under `limit` bytes."""
+    lines: list[str] = []
+    for m in missed:
+        line = f"[{_label(m)}]: {m.text.strip()}"
+        if _bytes(line) > limit - 2000:
+            for j, piece in enumerate(_split_text(line, limit - 2000)):
+                lines.append(piece if j == 0 else f"[{_label(m)}, continued]: {piece}")
+        else:
+            lines.append(line)
+    groups: list[list[str]] = [[]]
+    size = 0
+    for line in lines:
+        if groups[-1] and size + _bytes(line) > limit - 2000:
+            groups.append([])
+            size = 0
+        groups[-1].append(line)
+        size += _bytes(line) + 2
+    n = len(groups)
+    return [
+        f'<conversation_so_far part="{i + 1}/{n}">\n\n'
+        + "\n\n".join(g)
+        + "\n</conversation_so_far>\n\n"
+        + f"(Chat history import, part {i + 1} of {n}: earlier messages of this chat, oldest first; "
+        "messages labelled 'you' were written by you. Do not continue the story yet; reply only: ok)"
+        for i, g in enumerate(groups)
+    ]
+
+
+def needs_split(missed: list[Msg], current: Msg | None, notes: list[str], ctx_update: str) -> bool:
+    total = sum(_bytes(m.text) + 20 for m in missed)
+    total += _bytes(current.text) if current else 0
+    total += sum(_bytes(n) for n in notes) + _bytes(ctx_update)
+    return total > MAX_TURN_BYTES

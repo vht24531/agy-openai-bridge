@@ -358,9 +358,36 @@ class Engine:
             async for ev in self._run_turn(sid, plan, parsed, model, stops):
                 yield ev
 
+    async def _import_history(self, sid: str, missed: list[Msg]) -> None:
+        """Send a long recap as several silent turns so agy does not truncate it."""
+        parts = convo.recap_parts(missed)
+        for i, part in enumerate(parts):
+            log.info(
+                "importing history part %d/%d (%d bytes) into %s",
+                i + 1,
+                len(parts),
+                len(part.encode()),
+                sid[:8],
+            )
+            res = await self.acp.request(
+                "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": part}]}
+            )
+            if (res or {}).get("stopReason", "end_turn") != "end_turn":
+                raise AcpError(f"history import stopped: {res}")
+
     async def _run_turn(self, sid, plan: Plan, parsed, model, stops) -> AsyncIterator[Event]:
         await self._set_model(sid, model)
+        if plan.missed and convo.needs_split(plan.missed, plan.current, plan.notes, plan.ctx_update):
+            self._busy.add(sid)
+            try:
+                await self._import_history(sid, plan.missed)
+            finally:
+                self._busy.discard(sid)
+            plan.missed = []
         text = convo.format_turn(plan.missed, plan.current, plan.notes, plan.ctx_update, plan.continue_last)
+        if len(text.encode()) > convo.MAX_TURN_BYTES + 30_000:
+            size = len(text.encode())
+            raise RequestError(f"message too large for agy ({size} bytes; agy truncates turns above ~190 KB)")
         if self.cfg.debug_dir:
             _dump(self.cfg.debug_dir, sid, parsed, text)
         images = [img for m in plan.missed + ([plan.current] if plan.current else []) for img in m.images]
