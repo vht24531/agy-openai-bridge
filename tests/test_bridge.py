@@ -1,0 +1,241 @@
+"""End-to-end tests against the fake `agy acp` (tests/fake_agy.py)."""
+
+import json
+
+from conftest import calls, make_cfg, prompts
+
+from agy_bridge.engine import Engine
+from agy_bridge.server import make_app
+
+SYS = [{"role": "system", "content": "You are Mira.\n\nShe runs an inn."}]
+GREET = {"role": "assistant", "content": "Welcome!"}
+
+
+async def chat(client, messages, **kw):
+    r = await client.post("/v1/chat/completions", json={"messages": messages, **kw})
+    body = await r.json()
+    assert r.status == 200, body
+    return body["choices"][0]["message"]["content"], body
+
+
+async def test_models(client):
+    r = await client.get("/v1/models")
+    ids = [m["id"] for m in (await r.json())["data"]]
+    assert ids == ["fake-model-low", "fake-model-high"]
+
+
+async def test_first_turn_creates_session_with_system_append(client, agy_log):
+    text, body = await chat(client, SYS + [GREET, {"role": "user", "content": "A room please"}])
+    assert text.startswith("echo(1):")
+    assert body["usage"]["prompt_tokens"] == 11
+    new = calls(agy_log, "session/new")
+    assert len(new) == 1
+    assert "You are Mira." in new[0]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+    # greeting was never seen by agy, so it is sent once as context
+    p = prompts(agy_log)[0]["params"]["prompt"][0]["text"]
+    assert "<conversation_so_far>" in p and "Welcome!" in p and p.rstrip().endswith("A room please")
+
+
+async def test_followup_sends_only_new_message(client, agy_log):
+    u1 = {"role": "user", "content": "A room please"}
+    a1, _ = await chat(client, SYS + [GREET, u1])
+    u2 = {"role": "user", "content": "And a meal"}
+    a2, _ = await chat(client, SYS + [GREET, u1, {"role": "assistant", "content": a1}, u2])
+    assert a2.startswith("echo(2):")
+    ps = prompts(agy_log)
+    assert ps[1]["params"]["prompt"][0]["text"] == "And a meal"
+    assert ps[1]["params"]["sessionId"] == ps[0]["params"]["sessionId"]
+    assert len(calls(agy_log, "session/new")) == 1
+
+
+async def test_swipe_forks_previous_checkpoint(client, agy_log):
+    u1 = {"role": "user", "content": "A room please"}
+    a1, _ = await chat(client, SYS + [GREET, u1])
+    u2 = {"role": "user", "content": "And a meal"}
+    hist = SYS + [GREET, u1, {"role": "assistant", "content": a1}, u2]
+    await chat(client, hist)
+    swipe, _ = await chat(client, hist)  # identical request = swipe/regenerate
+    assert swipe.startswith("echo(2):")  # forked conversation has turn 1 only
+    forks = calls(agy_log, "session/fork")
+    assert len(forks) == 1
+    assert forks[0]["params"]["_meta"]["jetbrains"]["air"]["fork"]["messageId"] == "step-1"
+    assert prompts(agy_log)[-1]["params"]["prompt"][0]["text"] == "And a meal"
+
+
+async def test_regenerate_first_reply_starts_fresh(client, agy_log):
+    hist = SYS + [GREET, {"role": "user", "content": "hi"}]
+    await chat(client, hist)
+    await chat(client, hist)
+    assert len(calls(agy_log, "session/new")) == 2
+    assert not calls(agy_log, "session/fork")
+
+
+async def test_edited_reply_fuzzy_match_keeps_session(client, agy_log):
+    u1 = {"role": "user", "content": "A room please"}
+    a1, _ = await chat(client, SYS + [GREET, u1])
+    edited = a1 + "!"  # tiny client-side change (regex script, trimming...)
+    await chat(
+        client, SYS + [GREET, u1, {"role": "assistant", "content": edited}, {"role": "user", "content": "x"}]
+    )
+    assert len(calls(agy_log, "session/new")) == 1
+    assert prompts(agy_log)[-1]["params"]["prompt"][0]["text"] == "x"
+
+
+async def test_rewritten_reply_is_sent_as_missed_context(client, agy_log):
+    u1 = {"role": "user", "content": "A room please"}
+    await chat(client, SYS + [GREET, u1])
+    hist = SYS + [GREET, u1, {"role": "assistant", "content": "Totally different text written by the user"}]
+    await chat(client, hist + [{"role": "user", "content": "next"}])
+    # no checkpoint matched: new session with full visible chat replayed once
+    assert len(calls(agy_log, "session/new")) == 2
+    assert "Totally different text" in prompts(agy_log)[-1]["params"]["prompt"][0]["text"]
+
+
+async def test_continue_last_assistant_message(client, agy_log):
+    u1 = {"role": "user", "content": "A room please"}
+    a1, _ = await chat(client, SYS + [GREET, u1])
+    await chat(client, SYS + [GREET, u1, {"role": "assistant", "content": a1}])
+    p = prompts(agy_log)[-1]["params"]["prompt"][0]["text"]
+    assert "Continue your last message" in p
+    assert prompts(agy_log)[-1]["params"]["sessionId"] == prompts(agy_log)[0]["params"]["sessionId"]
+
+
+async def test_authors_note_sent_per_turn(client, agy_log):
+    msgs = SYS + [GREET, {"role": "user", "content": "go"}, {"role": "system", "content": "[AN: rain]"}]
+    await chat(client, msgs)
+    p = prompts(agy_log)[-1]["params"]["prompt"][0]["text"]
+    assert "<instructions_for_this_reply>" in p and "[AN: rain]" in p
+
+
+async def test_context_change_small_sends_update(client, agy_log):
+    u1 = {"role": "user", "content": "A room please"}
+    a1, _ = await chat(client, SYS + [GREET, u1])
+    sys2 = [{"role": "system", "content": "You are Mira.\n\nShe runs an inn.\n\nIt is raining."}]
+    await chat(
+        client, sys2 + [GREET, u1, {"role": "assistant", "content": a1}, {"role": "user", "content": "x"}]
+    )
+    p = prompts(agy_log)[-1]["params"]["prompt"][0]["text"]
+    assert "<context_update>" in p and "It is raining." in p
+    assert len(calls(agy_log, "session/new")) == 1
+    # sent once: the next turn with the same context does not repeat it
+    a2, _ = await chat(
+        client, sys2 + [GREET, u1, {"role": "assistant", "content": a1}, {"role": "user", "content": "x"}]
+    )
+    hist = sys2 + [GREET, u1, {"role": "assistant", "content": a1}, {"role": "user", "content": "x"}]
+    await chat(client, hist + [{"role": "assistant", "content": a2}, {"role": "user", "content": "y"}])
+    assert prompts(agy_log)[-1]["params"]["prompt"][0]["text"] == "y"
+
+
+async def test_example_dialogue_appearing_later_does_not_reset(client, agy_log):
+    # SillyTavern adds example dialogues once the chat is long enough / budget allows
+    u1 = {"role": "user", "content": "A room please"}
+    a1, _ = await chat(client, SYS + [GREET, u1])
+    more = [{"role": "system", "content": SYS[0]["content"] + "\n\n" + "Example: " + "x" * 3000}]
+    await chat(
+        client, more + [GREET, u1, {"role": "assistant", "content": a1}, {"role": "user", "content": "q"}]
+    )
+    assert len(calls(agy_log, "session/new")) == 1
+
+
+async def test_context_change_large_starts_new_session(client, agy_log):
+    u1 = {"role": "user", "content": "A room please"}
+    a1, _ = await chat(client, SYS + [GREET, u1])
+    other = [{"role": "system", "content": "You are Grok the orc.\n\nHe forges swords."}]
+    await chat(
+        client, other + [GREET, u1, {"role": "assistant", "content": a1}, {"role": "user", "content": "x"}]
+    )
+    assert len(calls(agy_log, "session/new")) == 2
+
+
+async def test_front_trimmed_history_matches_by_tail(client, agy_log):
+    hist = SYS + [GREET]
+    for i in range(4):
+        hist.append({"role": "user", "content": f"u{i}"})
+        a, _ = await chat(client, hist)
+        hist.append({"role": "assistant", "content": a})
+    trimmed = SYS + hist[-5:] + [{"role": "user", "content": "latest"}]
+    await chat(client, trimmed)
+    assert len(calls(agy_log, "session/new")) == 1
+    assert prompts(agy_log)[-1]["params"]["prompt"][0]["text"] == "latest"
+
+
+async def test_tools_rejected(client):
+    r = await client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "function"}]},
+    )
+    assert r.status == 400
+    assert "not supported" in (await r.json())["error"]["message"]
+
+
+async def test_unknown_model_400(client):
+    r = await client.post(
+        "/v1/chat/completions", json={"model": "gpt-4", "messages": [{"role": "user", "content": "x"}]}
+    )
+    assert r.status == 400
+
+
+async def test_streaming_and_stop(client, agy_log):
+    r = await client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "hello world"}], "stream": True, "stop": ["world"]},
+    )
+    assert r.status == 200
+    raw = (await r.read()).decode()
+    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+    text = "".join(e["choices"][0]["delta"].get("content", "") for e in events)
+    assert text == "echo(1): hello "
+    assert events[-1]["choices"][0]["finish_reason"] == "stop" and "usage" in events[-1]
+    assert raw.rstrip().endswith("data: [DONE]")
+
+
+async def test_api_key(aiohttp_client, tmp_path, agy_log):
+    app = make_app(Engine(make_cfg(tmp_path, api_key="sekret")))
+    c = await aiohttp_client(app)
+    assert (await c.get("/v1/models")).status == 401
+    assert (await c.get("/v1/models", headers={"Authorization": "Bearer sekret"})).status == 200
+
+
+async def test_restart_resumes_session(aiohttp_client, tmp_path, agy_log):
+    cfg = make_cfg(tmp_path)
+    u1 = {"role": "user", "content": "A room please"}
+    c1 = await aiohttp_client(make_app(Engine(cfg)))
+    a1, _ = await chat(c1, SYS + [GREET, u1])
+    await c1.close()
+    c2 = await aiohttp_client(make_app(Engine(cfg)))
+    await chat(c2, SYS + [GREET, u1, {"role": "assistant", "content": a1}, {"role": "user", "content": "x"}])
+    assert len(calls(agy_log, "session/resume")) == 1
+    assert len(calls(agy_log, "session/new")) == 1
+
+
+async def test_reordered_example_dialogue_is_same_context(client, agy_log):
+    ex = ["U: a?\nC: A.", "U: b?\nC: B.", "U: c?\nC: C."]
+    s1 = [{"role": "system", "content": "Card text.\n\n" + "\n".join(ex)}]
+    s2 = [{"role": "system", "content": "Card text.\n\n" + "\n".join(reversed(ex))}]
+    u1 = {"role": "user", "content": "hi"}
+    a1, _ = await chat(client, s1 + [GREET, u1])
+    await chat(
+        client, s2 + [GREET, u1, {"role": "assistant", "content": a1}, {"role": "user", "content": "q"}]
+    )
+    assert len(calls(agy_log, "session/new")) == 1
+    assert prompts(agy_log)[-1]["params"]["prompt"][0]["text"] == "q"
+
+
+def test_prune(tmp_path, agy_log):
+    import time as _t
+
+    from agy_bridge.prune import prune
+    from agy_bridge.store import Store
+
+    cfg = make_cfg(tmp_path)
+    import os as _os
+
+    _os.makedirs(cfg.data_dir, exist_ok=True)
+    st = Store(_os.path.join(cfg.data_dir, "bridge.sqlite"))
+    st.set_session("old-1", None)
+    st.set_session("new-1", None)
+    st.db.execute("UPDATE sessions SET used=? WHERE session_id='old-1'", (_t.time() - 30 * 86400,))
+    assert prune(cfg, 14) == 0
+    cmds = [json.loads(line) for line in open(agy_log, encoding="utf-8")]
+    assert cmds == [{"cmd": ["conversations", "clean", "--yes", "old-1"]}]
+    assert [s for s, _ in st.all_sessions()] == ["new-1"]

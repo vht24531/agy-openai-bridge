@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agy-openai-bridge"
+dynamic = ["version"]
+description = "OpenAI-compatible chat endpoint for SillyTavern & co., backed by the official Antigravity CLI (agy acp) under your own login"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = ["aiohttp>=3.9"]
+keywords = ["antigravity", "agy", "sillytavern", "openai", "acp", "roleplay"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-aiohttp>=1.0", "ruff"]
+
+[project.scripts]
+agy-bridge = "agy_bridge.cli:main"
+
+[tool.hatch.version]
+path = "src/agy_bridge/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agy_bridge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
