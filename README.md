@@ -42,8 +42,9 @@ overhead** (about 10k with the default agent). It still includes agy's small fix
 ```bash
 git clone https://github.com/vht24531/agy-openai-bridge
 cd agy-openai-bridge
-uv venv && uv pip install -e .        # or: pip install -e .
-agy-bridge                             # http://127.0.0.1:8765/v1
+uv venv && uv pip install -e .
+uv run agy-bridge                      # http://127.0.0.1:8765/v1
+# (or: source .venv/bin/activate && agy-bridge, or .venv/bin/agy-bridge)
 ```
 
 Options (`agy-bridge --help`):
